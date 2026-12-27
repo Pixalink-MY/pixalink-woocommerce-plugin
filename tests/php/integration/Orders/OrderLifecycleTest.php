@@ -152,7 +152,7 @@ final class OrderLifecycleTest extends \WP_UnitTestCase {
 
 		$order = wc_get_order( $order->get_id() );
 		$order->update_status( 'completed' );
-		$this->assertSame( array( 'order.paid', 'order.completed' ), $this->event_types_of( $order ) );
+		$this->assertSame( array( 'order.paid', 'order.refunded', 'order.completed' ), $this->event_types_of( $order ), 'The refund follows the paid event.' );
 	}
 
 	public function test_a_cash_on_delivery_order_cancelled_before_delivery_was_never_paid(): void {
@@ -162,6 +162,51 @@ final class OrderLifecycleTest extends \WP_UnitTestCase {
 		$events = $this->events_of( $order );
 		$this->assertSame( array( 'order.cancelled' ), $this->event_types_of( $order ) );
 		$this->assertFalse( $events[0]->payload['was_paid'] );
+	}
+
+	public function test_a_refund_before_delivery_goes_out_after_the_paid_event(): void {
+		$order = $this->cash_on_delivery_order();
+		wc_create_refund(
+			array(
+				'order_id' => $order->get_id(),
+				'amount'   => '1.00',
+			)
+		);
+
+		wc_get_order( $order->get_id() )->update_status( 'completed' );
+
+		$this->assertSame( array( 'order.paid', 'order.refunded', 'order.completed' ), $this->event_types_of( $order ) );
+	}
+
+	public function test_trashing_an_undelivered_cash_on_delivery_order_releases_its_redemptions(): void {
+		$order    = $this->cash_on_delivery_order();
+		$order_id = $order->get_id();
+
+		$order->delete( false );
+
+		$this->assertSame( array( 'order.redemptions_released' ), $this->event_types_of( wc_get_order( $order_id ) ) );
+	}
+
+	public function test_refunding_an_undelivered_cash_on_delivery_order_in_full_releases_its_holds(): void {
+		$order = $this->cash_on_delivery_order();
+		OrderMeta::update(
+			$order,
+			array(
+				OrderMeta::REDEMPTION_STATE => OrderMeta::REDEMPTION_HELD,
+				OrderMeta::REDEMPTIONS      => array( array( 'redemption_id' => 'CH-cod1' ) ),
+			)
+		);
+
+		wc_create_refund(
+			array(
+				'order_id' => $order->get_id(),
+				'amount'   => $order->get_total(),
+			)
+		);
+
+		$events = $this->events_of( $order );
+		$this->assertSame( array( 'order.redemptions_released' ), $this->event_types_of( $order ) );
+		$this->assertSame( array( 'CH-cod1' ), $events[0]->payload['redemption_ids'] );
 	}
 
 	public function test_a_shop_can_count_cash_on_delivery_as_paid_at_processing(): void {
