@@ -123,6 +123,56 @@ final class OrderLifecycleTest extends \WP_UnitTestCase {
 		$this->assertSame( 'processing', $events[1]->payload['previous_status'] );
 	}
 
+	/**
+	 * An order paid in cash on delivery, already Processing (as WooCommerce sets it at checkout).
+	 *
+	 * @return \WC_Order
+	 */
+	private function cash_on_delivery_order(): \WC_Order {
+		$order = $this->create_order();
+		$order->set_payment_method( 'cod' );
+		$order->save();
+		$order->update_status( 'processing' );
+
+		return $order;
+	}
+
+	public function test_a_cash_on_delivery_order_counts_as_paid_only_when_completed(): void {
+		$order = $this->cash_on_delivery_order();
+		$this->assertSame( array(), $this->event_types_of( $order ), 'Processing is not paid when the money comes on delivery.' );
+
+		$this->assertSame( 0, Plugin::instance()->events()->lifecycle()->resend( wc_get_order( $order->get_id() ) ), 'Nor does the reconciler send it.' );
+		wc_create_refund(
+			array(
+				'order_id' => $order->get_id(),
+				'amount'   => '1.00',
+			)
+		);
+		$this->assertSame( array(), $this->event_types_of( $order ), 'Nothing was earned, so a refund has nothing to reverse.' );
+
+		$order = wc_get_order( $order->get_id() );
+		$order->update_status( 'completed' );
+		$this->assertSame( array( 'order.paid', 'order.completed' ), $this->event_types_of( $order ) );
+	}
+
+	public function test_a_cash_on_delivery_order_cancelled_before_delivery_was_never_paid(): void {
+		$order = $this->cash_on_delivery_order();
+		$order->update_status( 'cancelled' );
+
+		$events = $this->events_of( $order );
+		$this->assertSame( array( 'order.cancelled' ), $this->event_types_of( $order ) );
+		$this->assertFalse( $events[0]->payload['was_paid'] );
+	}
+
+	public function test_a_shop_can_count_cash_on_delivery_as_paid_at_processing(): void {
+		add_filter( 'pixalink_loyalty_paid_on_completion_methods', '__return_empty_array' );
+
+		$order = $this->cash_on_delivery_order();
+
+		remove_filter( 'pixalink_loyalty_paid_on_completion_methods', '__return_empty_array' );
+		$this->assertSame( array( 'order.paid' ), $this->event_types_of( $order ) );
+	}
+
 	public function test_each_partial_refund_is_one_event_with_its_line_items(): void {
 		$order = $this->create_order();
 		$order->payment_complete();
