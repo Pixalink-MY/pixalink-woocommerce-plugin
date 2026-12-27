@@ -3,7 +3,10 @@ name: CI
 # Runner policy. The repository is public, so:
 # - Every job runs on GitHub-hosted `ubuntu-24.04` (free for public repositories). Never the
 #   Pixalink-MY self-hosted runners: they sit on the office network, and a public repository's
-#   fork pull requests would run their code there.
+#   fork pull requests would run their code there. A fork pull request runs the workflow file from
+#   the fork, so this file cannot enforce it: the organisation's runner groups must not allow public
+#   repositories, and outside contributors' runs need approval. The gate job below fails any change
+#   that names another runner here.
 # - The rules below were written for long-lived self-hosted runners and still hold on a fresh
 #   VM; on GitHub-hosted runners /opt/ci-cache is simply empty (or not writable), and every
 #   script below falls back to a job-local cache.
@@ -67,7 +70,16 @@ jobs:
         with:
           clean: true
           persist-credentials: false
-          sparse-checkout: bin/ci
+          sparse-checkout: |
+            bin/ci
+            .github/workflows
+      - name: Workflows run on GitHub-hosted runners only
+        run: |
+          shopt -s nullglob
+          if grep -nE '^[[:space:]]*runs-on:' .github/workflows/*.yml .github/workflows/*.yaml | grep -vE 'runs-on:[[:space:]]+ubuntu-[0-9.]+[[:space:]]*$'; then
+            echo "::error::Every job must run on a GitHub-hosted ubuntu-* runner (see the runner policy in ci.yml)."
+            exit 1
+          fi
       - uses: actions/setup-node@v7
         with:
           node-version-file: .nvmrc
