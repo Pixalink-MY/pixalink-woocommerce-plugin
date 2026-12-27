@@ -371,13 +371,7 @@ final class SsoLanding {
 		set_transient( self::PENDING_TRANSIENT . $user_id, $ticket, self::PENDING_TTL );
 
 		$url = add_query_arg( self::CONFIRM_PARAM, wp_create_nonce( self::nonce_action( $user_id ) ), $target );
-		MemberLanding::notice(
-			sprintf(
-				/* translators: %s: link that confirms. */
-				__( 'Link this account to your loyalty membership? %s', 'pixalink-loyalty-for-woocommerce' ),
-				'<a class="button" href="' . esc_url( $url ) . '">' . esc_html__( 'Link my account', 'pixalink-loyalty-for-woocommerce' ) . '</a>'
-			)
-		);
+		MemberLanding::notice( MemberLanding::link_question( null, $url ) );
 	}
 
 	/**

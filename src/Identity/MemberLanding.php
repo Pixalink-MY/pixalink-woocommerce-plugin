@@ -271,6 +271,32 @@ final class MemberLanding {
 	}
 
 	/**
+	 * The question asked before a membership is linked to the signed-in account, with its confirmation button. It says
+	 * what linking allows, since the membership may not be the shopper's own (a link someone else sent).
+	 *
+	 * @param string|null $masked_phone The membership's masked number, or null when it is not known yet.
+	 * @param string      $url          Confirmation link.
+	 * @return string HTML.
+	 */
+	public static function link_question( ?string $masked_phone, string $url ): string {
+		$button = '<a class="button" href="' . esc_url( $url ) . '">' . esc_html__( 'Link my account', 'pixalink-loyalty-for-woocommerce' ) . '</a>';
+		if ( null === $masked_phone ) {
+			return sprintf(
+				/* translators: %s: link that confirms. */
+				__( 'Link this account to your loyalty membership? Whoever holds that membership will be able to sign in to this account from the member portal. %s', 'pixalink-loyalty-for-woocommerce' ),
+				$button
+			);
+		}
+
+		return sprintf(
+			/* translators: 1: masked phone number of the membership, such as +*******6789; 2: link that confirms. */
+			__( 'Link this account to the loyalty membership with the number %1$s? Whoever holds that membership will be able to sign in to this account from the member portal. %2$s', 'pixalink-loyalty-for-woocommerce' ),
+			esc_html( $masked_phone ),
+			$button
+		);
+	}
+
+	/**
 	 * Show a notice on the next page.
 	 *
 	 * @param string $message Message.
