@@ -9,6 +9,7 @@ namespace Pixalink\Loyalty\Tests\Integration\Identity;
 
 use Pixalink\Loyalty\Identity\GuestLinkStore;
 use Pixalink\Loyalty\Identity\Link;
+use Pixalink\Loyalty\Identity\Module;
 use Pixalink\Loyalty\Identity\ShopperContext;
 use Pixalink\Loyalty\Identity\ShopperContextInterface;
 use Pixalink\Loyalty\Identity\SignInState;
@@ -313,6 +314,48 @@ final class SsoLandingTest extends \WP_UnitTestCase {
 		do_action( 'wp_login', $staff->user_login, $staff );
 
 		$this->assertSame( '', get_user_meta( $staff->ID, UserMeta::CUSTOMER_ID, true ) );
+	}
+
+	public function test_a_recognised_guest_who_then_logs_in_is_asked_before_the_membership_moves_to_the_account(): void {
+		$this->landing()->handle( Responses::SSO_TICKET_NO_EMAIL . 'abc1', '/?pixalink_sso=x' );
+		$this->continued();
+		wc_clear_notices();
+		$shopper = get_userdata( $this->make_user( 'shopper@example.com' ) );
+
+		wp_set_current_user( $shopper->ID );
+		do_action( 'wp_login', $shopper->user_login, $shopper );
+
+		$this->assertFalse( UserMeta::is_verified( $shopper->ID ), 'Logging in does not attach the membership the browser held.' );
+
+		Plugin::instance()->identity()->on_template_redirect();
+		$notices = self::notices();
+		$this->assertStringContainsString( '+*******9999', $notices, 'The membership is named by its masked number.' );
+		$this->assertStringContainsString( 'will be able to sign in to this account', $notices );
+		$confirm = $this->confirmation_url();
+		parse_str( (string) wp_parse_url( $confirm, PHP_URL_QUERY ), $query );
+
+		Plugin::instance()->identity()->confirm_guest_link( 'forged', '/' );
+		$this->assertFalse( UserMeta::is_verified( $shopper->ID ), 'Only the nonce minted for this account confirms.' );
+
+		Plugin::instance()->identity()->confirm_guest_link( (string) $query[ Module::CONFIRM_GUEST_LINK_PARAM ], '/' );
+		$this->assertSame( Responses::NEW_CUSTOMER_ID, get_user_meta( $shopper->ID, UserMeta::CUSTOMER_ID, true ) );
+	}
+
+	public function test_a_guest_membership_waiting_for_one_account_is_not_offered_to_another(): void {
+		$this->landing()->handle( Responses::SSO_TICKET_NO_EMAIL . 'abc1', '/?pixalink_sso=x' );
+		$this->continued();
+		$first = get_userdata( $this->make_user( 'first@example.com' ) );
+		wp_set_current_user( $first->ID );
+		do_action( 'wp_login', $first->user_login, $first );
+		$nonce = wp_create_nonce( 'pixalink_guest_link_' . $first->ID );
+
+		$second = get_userdata( $this->make_user( 'second@example.com' ) );
+		wp_set_current_user( $second->ID );
+		do_action( 'wp_login', $second->user_login, $second );
+		Plugin::instance()->identity()->confirm_guest_link( $nonce, '/' );
+
+		$this->assertFalse( UserMeta::is_verified( $second->ID ) );
+		$this->assertFalse( UserMeta::is_verified( $first->ID ) );
 	}
 
 	public function test_a_guest_the_store_cannot_register_is_told_they_were_recognised_without_an_account_sentence(): void {
