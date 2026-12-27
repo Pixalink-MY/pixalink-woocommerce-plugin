@@ -177,6 +177,7 @@ final class SsoLandingTest extends \WP_UnitTestCase {
 		self::registration_off();
 
 		$this->landing()->handle( Responses::SSO_TICKET_NEW . 'order01', '/shop/?pixalink_sso=x' );
+		$this->continued();
 
 		$this->assertSame( 0, get_current_user_id() );
 		$this->assertFalse( email_exists( 'portal.member@example.com' ), 'No state cookie: the Order button path is unchanged.' );
@@ -254,7 +255,8 @@ final class SsoLandingTest extends \WP_UnitTestCase {
 		$user_id = $this->make_user();
 		$this->link_member( $user_id );
 
-		$target = $this->landing()->handle( Responses::SSO_TICKET_MEMBER . 'abc123', '/shop/?pixalink_sso=' . Responses::SSO_TICKET_MEMBER . 'abc123&orderby=price' );
+		$this->landing()->handle( Responses::SSO_TICKET_MEMBER . 'abc123', '/shop/?pixalink_sso=' . Responses::SSO_TICKET_MEMBER . 'abc123&orderby=price' );
+		$target = $this->continued();
 
 		$this->assertSame( home_url( '/shop/?orderby=price' ), $target );
 		$this->assertStringNotContainsString( 'pixalink_sso', $target );
@@ -269,7 +271,8 @@ final class SsoLandingTest extends \WP_UnitTestCase {
 	}
 
 	public function test_a_new_member_gets_a_customer_account_and_is_signed_in(): void {
-		$target = $this->landing()->handle( Responses::SSO_TICKET_NEW . 'abc123', '/?pixalink_sso=' . Responses::SSO_TICKET_NEW . 'abc123' );
+		$this->landing()->handle( Responses::SSO_TICKET_NEW . 'abc123', '/?pixalink_sso=' . Responses::SSO_TICKET_NEW . 'abc123' );
+		$target = $this->continued();
 
 		$this->assertSame( home_url( '/' ), $target );
 		$user = get_user_by( 'email', 'portal.member@example.com' );
@@ -289,6 +292,7 @@ final class SsoLandingTest extends \WP_UnitTestCase {
 		update_option( 'woocommerce_myaccount_page_id', $account_page );
 
 		$this->landing()->handle( Responses::SSO_TICKET_NO_EMAIL . 'abc1', '/?pixalink_sso=' . Responses::SSO_TICKET_NO_EMAIL . 'abc1' );
+		$this->continued();
 
 		$this->assertSame( 0, get_current_user_id() );
 		$session_id = ShopperContext::current_session_id();
@@ -303,6 +307,7 @@ final class SsoLandingTest extends \WP_UnitTestCase {
 
 	public function test_a_recognised_guest_who_then_logs_in_as_staff_does_not_link_the_staff_account(): void {
 		$this->landing()->handle( Responses::SSO_TICKET_NO_EMAIL . 'abc1', '/?pixalink_sso=x' );
+		$this->continued();
 		$staff = get_userdata( $this->make_user( 'staff@example.com', 'shop_manager' ) );
 
 		do_action( 'wp_login', $staff->user_login, $staff );
@@ -315,6 +320,7 @@ final class SsoLandingTest extends \WP_UnitTestCase {
 		update_option( 'woocommerce_enable_signup_and_login_from_checkout', 'no' );
 
 		$this->landing()->handle( Responses::SSO_TICKET_MEMBER . 'abc123', '/?pixalink_sso=x' );
+		$this->continued();
 
 		$this->assertSame( 0, get_current_user_id() );
 		$this->assertFalse( email_exists( Responses::MEMBER_EMAIL ), 'No account was created.' );
@@ -330,6 +336,7 @@ final class SsoLandingTest extends \WP_UnitTestCase {
 		update_option( 'woocommerce_enable_signup_and_login_from_checkout', 'yes' );
 
 		$this->landing()->handle( Responses::SSO_TICKET_NO_EMAIL . 'abc1', '/?pixalink_sso=x' );
+		$this->continued();
 
 		$this->assertSame( 0, get_current_user_id() );
 		$this->assertSame( Responses::NEW_CUSTOMER_ID, ( new GuestLinkStore() )->get( ShopperContext::current_session_id() )?->customer_id );
@@ -462,6 +469,7 @@ final class SsoLandingTest extends \WP_UnitTestCase {
 		$this->link_member( $admin_id );
 
 		$this->landing()->handle( Responses::SSO_TICKET_MEMBER . 'abc123', '/?pixalink_sso=x' );
+		$this->continued();
 
 		$this->assertSame( 0, get_current_user_id() );
 		$this->assertSame( ShopperContextInterface::STATE_VERIFIED, Plugin::instance()->shopper()->state(), 'Verified as a guest for this session only.' );
@@ -472,6 +480,7 @@ final class SsoLandingTest extends \WP_UnitTestCase {
 		$user_id = $this->make_user( Responses::MEMBER_EMAIL );
 
 		$this->landing()->handle( Responses::SSO_TICKET_MEMBER . 'abc123', '/?pixalink_sso=x' );
+		$this->continued();
 
 		$this->assertSame( 0, get_current_user_id(), 'An e-mail match is not proof of the account.' );
 		$this->assertFalse( UserMeta::is_verified( $user_id ) );
@@ -598,6 +607,19 @@ final class SsoLandingTest extends \WP_UnitTestCase {
 	}
 
 	/**
+	 * Press "Continue" on the notice a logged-out ticket arrival shows, in the same browser session.
+	 *
+	 * @return string Where the shopper is redirected.
+	 */
+	private function continued(): string {
+		$url = $this->confirmation_url();
+		wc_clear_notices();
+		$this->assertStringContainsString( SsoLanding::CONTINUE_PARAM . '=', $url );
+
+		return $this->landing()->continue_sign_in( $this->query_value( $url, SsoLanding::CONTINUE_PARAM ), (string) wp_parse_url( $url, PHP_URL_PATH ) . '?' . (string) wp_parse_url( $url, PHP_URL_QUERY ) );
+	}
+
+	/**
 	 * One query parameter of a URL.
 	 *
 	 * @param string $url  URL.
@@ -616,6 +638,7 @@ final class SsoLandingTest extends \WP_UnitTestCase {
 		$ticket = Responses::SSO_TICKET_MEMBER . 'once01';
 
 		$this->landing()->handle( $ticket, '/?pixalink_sso=' . $ticket );
+		$this->continued();
 		$this->assertSame( $user_id, get_current_user_id() );
 
 		wp_set_current_user( 0 );

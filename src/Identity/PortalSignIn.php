@@ -465,7 +465,7 @@ final class PortalSignIn {
 			return $fallback;
 		}
 
-		return remove_query_arg( array( SsoLanding::PARAM, SsoLanding::CONFIRM_PARAM ), $url );
+		return remove_query_arg( array( SsoLanding::PARAM, SsoLanding::CONFIRM_PARAM, SsoLanding::CONTINUE_PARAM ), $url );
 	}
 
 	/**
