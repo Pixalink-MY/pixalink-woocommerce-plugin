@@ -342,6 +342,19 @@ final class CallbackHandlerTest extends \WP_UnitTestCase {
 		$this->assertSame( 0, has_action( 'template_redirect', array( Plugin::instance()->identity()->oauth_callback(), 'on_template_redirect' ) ) );
 	}
 
+	public function test_a_number_verified_by_another_member_does_not_open_their_account(): void {
+		// An earlier member verified this number; it now belongs to the member signing in (a reissued number).
+		$user_id = $this->make_user( 'earlier.holder@example.com' );
+		UserMeta::store_link( $user_id, new Link( '4999', Responses::MEMBER_PHONE, 'MY', '2025-01-10T00:00:00Z', Link::VIA_OTP ) );
+		$state = $this->started();
+
+		$this->back_with( Responses::OAUTH_CODE_MEMBER . 'reissued', $state );
+
+		$this->assertSame( 0, get_current_user_id(), 'Not signed in to the earlier holder\'s account.' );
+		$this->assertSame( '4999', UserMeta::link( $user_id )?->customer_id, 'The account stays linked to the earlier member.' );
+		$this->assertFalse( get_user_by( 'email', Responses::MEMBER_EMAIL ), 'No second account for the same number either; they log in with the password.' );
+	}
+
 	public function test_a_logged_out_member_is_signed_in_to_their_linked_account(): void {
 		$user_id = $this->make_user();
 		$this->link_member( $user_id );

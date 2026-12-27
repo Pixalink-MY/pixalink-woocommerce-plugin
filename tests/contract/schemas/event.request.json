@@ -205,7 +205,7 @@
 			}
 		},
 		"order_reference_data": {
-			"description": "order.refund_deleted carries refund_id; order.redemptions_released carries reason: trashed | deleted (an unpaid order removed by the merchant; release every hold of the order) or payment_failed (with redemption_ids: release only those holds, so a release still in the outbox never undoes a hold placed on the same order since).",
+			"description": "order.refund_deleted carries refund_id; order.redemptions_released carries reason: trashed | deleted (an unpaid order removed by the merchant; release every hold of the order) or payment_failed / refunded (with redemption_ids: release only those holds; refunded is a pay-on-completion order refunded in full before it was paid, so a release still in the outbox never undoes a hold placed on the same order since).",
 			"type": "object",
 			"required": [ "order" ],
 			"properties": {

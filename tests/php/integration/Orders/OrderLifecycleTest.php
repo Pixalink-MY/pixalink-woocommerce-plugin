@@ -123,6 +123,101 @@ final class OrderLifecycleTest extends \WP_UnitTestCase {
 		$this->assertSame( 'processing', $events[1]->payload['previous_status'] );
 	}
 
+	/**
+	 * An order paid in cash on delivery, already Processing (as WooCommerce sets it at checkout).
+	 *
+	 * @return \WC_Order
+	 */
+	private function cash_on_delivery_order(): \WC_Order {
+		$order = $this->create_order();
+		$order->set_payment_method( 'cod' );
+		$order->save();
+		$order->update_status( 'processing' );
+
+		return $order;
+	}
+
+	public function test_a_cash_on_delivery_order_counts_as_paid_only_when_completed(): void {
+		$order = $this->cash_on_delivery_order();
+		$this->assertSame( array(), $this->event_types_of( $order ), 'Processing is not paid when the money comes on delivery.' );
+
+		$this->assertSame( 0, Plugin::instance()->events()->lifecycle()->resend( wc_get_order( $order->get_id() ) ), 'Nor does the reconciler send it.' );
+		wc_create_refund(
+			array(
+				'order_id' => $order->get_id(),
+				'amount'   => '1.00',
+			)
+		);
+		$this->assertSame( array(), $this->event_types_of( $order ), 'Nothing was earned, so a refund has nothing to reverse.' );
+
+		$order = wc_get_order( $order->get_id() );
+		$order->update_status( 'completed' );
+		$this->assertSame( array( 'order.paid', 'order.refunded', 'order.completed' ), $this->event_types_of( $order ), 'The refund follows the paid event.' );
+	}
+
+	public function test_a_cash_on_delivery_order_cancelled_before_delivery_was_never_paid(): void {
+		$order = $this->cash_on_delivery_order();
+		$order->update_status( 'cancelled' );
+
+		$events = $this->events_of( $order );
+		$this->assertSame( array( 'order.cancelled' ), $this->event_types_of( $order ) );
+		$this->assertFalse( $events[0]->payload['was_paid'] );
+	}
+
+	public function test_a_refund_before_delivery_goes_out_after_the_paid_event(): void {
+		$order = $this->cash_on_delivery_order();
+		wc_create_refund(
+			array(
+				'order_id' => $order->get_id(),
+				'amount'   => '1.00',
+			)
+		);
+
+		wc_get_order( $order->get_id() )->update_status( 'completed' );
+
+		$this->assertSame( array( 'order.paid', 'order.refunded', 'order.completed' ), $this->event_types_of( $order ) );
+	}
+
+	public function test_trashing_an_undelivered_cash_on_delivery_order_releases_its_redemptions(): void {
+		$order    = $this->cash_on_delivery_order();
+		$order_id = $order->get_id();
+
+		$order->delete( false );
+
+		$this->assertSame( array( 'order.redemptions_released' ), $this->event_types_of( wc_get_order( $order_id ) ) );
+	}
+
+	public function test_refunding_an_undelivered_cash_on_delivery_order_in_full_releases_its_holds(): void {
+		$order = $this->cash_on_delivery_order();
+		OrderMeta::update(
+			$order,
+			array(
+				OrderMeta::REDEMPTION_STATE => OrderMeta::REDEMPTION_HELD,
+				OrderMeta::REDEMPTIONS      => array( array( 'redemption_id' => 'CH-cod1' ) ),
+			)
+		);
+
+		wc_create_refund(
+			array(
+				'order_id' => $order->get_id(),
+				'amount'   => $order->get_total(),
+			)
+		);
+
+		$events = $this->events_of( $order );
+		$this->assertSame( array( 'order.redemptions_released' ), $this->event_types_of( $order ) );
+		$this->assertSame( array( 'CH-cod1' ), $events[0]->payload['redemption_ids'] );
+	}
+
+	public function test_a_shop_can_count_cash_on_delivery_as_paid_at_processing(): void {
+		add_filter( 'pixalink_loyalty_paid_on_completion_methods', '__return_empty_array' );
+
+		$order = $this->cash_on_delivery_order();
+
+		remove_filter( 'pixalink_loyalty_paid_on_completion_methods', '__return_empty_array' );
+		$this->assertSame( array( 'order.paid' ), $this->event_types_of( $order ) );
+	}
+
 	public function test_each_partial_refund_is_one_event_with_its_line_items(): void {
 		$order = $this->create_order();
 		$order->payment_complete();

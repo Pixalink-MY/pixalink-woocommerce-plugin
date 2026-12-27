@@ -23,8 +23,9 @@ defined( 'ABSPATH' ) || exit;
  *   ({@see MemberLanding::refuse_staff()}): nothing linked or signed in, a notice, `pixalink_loyalty_sso_refused_staff`;
  * - logged in: the account is linked ({@see MemberLanding::link_account()}), never switched from another member (the
  *   link to the same member is refreshed);
- * - logged out ({@see MemberLanding::sign_in()}): the account linked to the member (or holding the member's verified
- *   number) is signed in; with none, a customer account is created when the store allows registration, or the shopper
+ * - logged out ({@see MemberLanding::sign_in()}): the account linked to the member is signed in. An account linked to
+ *   a different member that holds the same verified number is not opened: the shopper stays a verified guest and is
+ *   asked to log in. With neither, a customer account is created when the store allows registration, or the shopper
  *   pressed the store's own sign-in button while "Sign in from Customer Portal" is on, and the e-mail is free. Accounts
  *   that can do more than shop are never signed in this way. Otherwise the shopper stays a guest with a verified link
  *   for this session, and a notice says they were recognised for this visit.
@@ -178,6 +179,14 @@ final class MemberLanding {
 	public function sign_in( array $customer, Link $link, bool $from_button ): void {
 		$user    = self::linked_user( $link );
 		$created = false;
+		if ( null === $user && self::number_held_by_another_member( $link ) ) {
+			// The number alone is no proof of that account: the shopper logs in to it with its password.
+			$this->keep_as_guest( $link );
+			self::notice( __( 'Welcome back! Log in to your account to see your points.', 'pixalink-loyalty-for-woocommerce' ) );
+
+			return;
+		}
+
 		if ( null === $user ) {
 			$user    = $this->create_account( $customer, $from_button );
 			$created = null !== $user;
@@ -262,6 +271,32 @@ final class MemberLanding {
 	}
 
 	/**
+	 * The question asked before a membership is linked to the signed-in account, with its confirmation button. It says
+	 * what linking allows, since the membership may not be the shopper's own (a link someone else sent).
+	 *
+	 * @param string|null $masked_phone The membership's masked number, or null when it is not known yet.
+	 * @param string      $url          Confirmation link.
+	 * @return string HTML.
+	 */
+	public static function link_question( ?string $masked_phone, string $url ): string {
+		$button = '<a class="button" href="' . esc_url( $url ) . '">' . esc_html__( 'Link my account', 'pixalink-loyalty-for-woocommerce' ) . '</a>';
+		if ( null === $masked_phone ) {
+			return sprintf(
+				/* translators: %s: link that confirms. */
+				__( 'Link this account to your loyalty membership? Whoever holds that membership will be able to sign in to this account from the member portal. %s', 'pixalink-loyalty-for-woocommerce' ),
+				$button
+			);
+		}
+
+		return sprintf(
+			/* translators: 1: masked phone number of the membership, such as +*******6789; 2: link that confirms. */
+			__( 'Link this account to the loyalty membership with the number %1$s? Whoever holds that membership will be able to sign in to this account from the member portal. %2$s', 'pixalink-loyalty-for-woocommerce' ),
+			esc_html( $masked_phone ),
+			$button
+		);
+	}
+
+	/**
 	 * Show a notice on the next page.
 	 *
 	 * @param string $message Message.
@@ -290,36 +325,66 @@ final class MemberLanding {
 	}
 
 	/**
-	 * The account already linked to the member, or holding the member's verified number.
+	 * The account already linked to the member.
 	 *
 	 * @param Link $link Verified link.
 	 * @return \WP_User|null
 	 */
 	private static function linked_user( Link $link ): ?\WP_User {
-		foreach ( array(
-			UserMeta::CUSTOMER_ID => $link->customer_id,
-			UserMeta::PHONE_E164  => $link->phone_e164,
-		) as $key => $value ) {
-			$ids = get_users(
-				array(
-					'meta_key'   => $key, // phpcs:ignore WordPress.DB.SlowDBQuery.slow_db_query_meta_key -- One lookup per portal sign-in.
-					'meta_value' => $value, // phpcs:ignore WordPress.DB.SlowDBQuery.slow_db_query_meta_value -- See above.
-					'fields'     => 'ID',
-					'number'     => 10,
-				)
-			);
+		foreach ( self::verified_links( UserMeta::CUSTOMER_ID, $link->customer_id ) as $id => $existing ) {
+			if ( $existing->customer_id === $link->customer_id ) {
+				$user = get_userdata( $id );
 
-			foreach ( $ids as $id ) {
-				$existing = is_numeric( $id ) ? UserMeta::link( (int) $id ) : null;
-				if ( null !== $existing && ( $existing->customer_id === $link->customer_id || $existing->phone_e164 === $link->phone_e164 ) ) {
-					$user = get_userdata( (int) $id );
-
-					return $user instanceof \WP_User ? $user : null;
-				}
+				return $user instanceof \WP_User ? $user : null;
 			}
 		}
 
 		return null;
+	}
+
+	/**
+	 * Whether an account linked to a different member holds the member's verified number (a number reissued since that
+	 * member verified it, for example). Such an account is not opened on the number alone.
+	 *
+	 * @param Link $link Verified link.
+	 * @return bool
+	 */
+	private static function number_held_by_another_member( Link $link ): bool {
+		foreach ( self::verified_links( UserMeta::PHONE_E164, $link->phone_e164 ) as $existing ) {
+			if ( $existing->phone_e164 === $link->phone_e164 && $existing->customer_id !== $link->customer_id ) {
+				return true;
+			}
+		}
+
+		return false;
+	}
+
+	/**
+	 * Verified links of the accounts whose meta matches, by user id.
+	 *
+	 * @param string $key   Meta key.
+	 * @param string $value Meta value.
+	 * @return array<int, Link>
+	 */
+	private static function verified_links( string $key, string $value ): array {
+		$ids = get_users(
+			array(
+				'meta_key'   => $key, // phpcs:ignore WordPress.DB.SlowDBQuery.slow_db_query_meta_key -- One lookup per portal sign-in.
+				'meta_value' => $value, // phpcs:ignore WordPress.DB.SlowDBQuery.slow_db_query_meta_value -- See above.
+				'fields'     => 'ID',
+				'number'     => 10,
+			)
+		);
+
+		$links = array();
+		foreach ( $ids as $id ) {
+			$existing = is_numeric( $id ) ? UserMeta::link( (int) $id ) : null;
+			if ( null !== $existing ) {
+				$links[ (int) $id ] = $existing;
+			}
+		}
+
+		return $links;
 	}
 
 	/**

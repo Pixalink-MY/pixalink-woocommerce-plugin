@@ -31,6 +31,10 @@ defined( 'ABSPATH' ) || exit;
  * | `woocommerce_refund_deleted` (refund was sent)               | `order.refund_deleted`         | refund id     |
  * | trash / delete of an unpaid order (HPOS hooks and CPT hooks) | `order.redemptions_released`   | —             |
  *
+ * An order whose money only arrives on delivery (cash on delivery by default, see
+ * `pixalink_loyalty_paid_on_completion_methods`) counts as paid only once it is Completed: WooCommerce sets it to
+ * Processing at checkout, before anyone has paid.
+ *
  * `order.paid` is guarded by `_pixalink_earn_state` (queued/delivered) and by the deterministic event id, so a
  * duplicate IPN plus the return-URL handler record it once. Events are only recorded while the store is connected;
  * the daily reconciler picks up paid orders missed while it was not.
@@ -156,8 +160,13 @@ final class OrderLifecycle {
 		$from = is_string( $from ) ? $from : '';
 		$to   = is_string( $to ) ? $to : '';
 
-		if ( in_array( $to, self::paid_statuses(), true ) ) {
-			$this->record_paid( $order );
+		if ( in_array( $to, self::paid_statuses(), true ) && $this->record_paid( $order ) && 'completed' === $to ) {
+			// Refunds made before a pay-on-completion order was delivered waited for its order.paid.
+			foreach ( $order->get_refunds() as $refund ) {
+				if ( $refund instanceof \WC_Order_Refund ) {
+					$this->record_refund( $order, $refund );
+				}
+			}
 		}
 
 		if ( 'completed' === $to ) {
@@ -281,7 +290,7 @@ final class OrderLifecycle {
 	 * @return bool Whether a new event was recorded.
 	 */
 	public function record_paid( \WC_Order $order ): bool {
-		if ( OrderMeta::is_paid_event_recorded( $order ) || ! $this->is_tracked( $order, EventType::ORDER_PAID ) ) {
+		if ( OrderMeta::is_paid_event_recorded( $order ) || self::waits_for_completion( $order ) || ! $this->is_tracked( $order, EventType::ORDER_PAID ) ) {
 			return false;
 		}
 
@@ -314,7 +323,7 @@ final class OrderLifecycle {
 			return false;
 		}
 
-		$was_paid = null !== $order->get_date_paid() || '' !== OrderMeta::earn_state( $order );
+		$was_paid = ( null !== $order->get_date_paid() || '' !== OrderMeta::earn_state( $order ) ) && ! self::waits_for_completion( $order );
 		OrderMeta::update( $order, array( self::CANCELLED_FROM_META => $from ) );
 
 		return $this->enqueue( $order, EventType::ORDER_CANCELLED, $this->orders->cancellation( $order, $from, $was_paid ), $from );
@@ -329,6 +338,16 @@ final class OrderLifecycle {
 	 */
 	public function record_refund( \WC_Order $order, \WC_Order_Refund $refund ): bool {
 		if ( ! $this->is_tracked( $order, EventType::ORDER_REFUNDED ) ) {
+			return false;
+		}
+
+		if ( self::waits_for_completion( $order ) ) {
+			// Not paid yet: the refund goes out after order.paid, at completion. Refunded in full before then, the
+			// order never will be, so its redemption holds are given back.
+			if ( (float) $order->get_remaining_refund_amount() <= 0 ) {
+				$this->release_holds( $order, 'refunded' );
+			}
+
 			return false;
 		}
 
@@ -354,7 +373,7 @@ final class OrderLifecycle {
 	 */
 	public function release_unpaid( \WC_Order $order, string $reason ): bool {
 		$status = (string) $order->get_status();
-		if ( null !== $order->get_date_paid() || '' !== OrderMeta::earn_state( $order ) || in_array( $status, array( 'cancelled', 'trash' ), true ) ) {
+		if ( ( null !== $order->get_date_paid() && ! self::waits_for_completion( $order ) ) || '' !== OrderMeta::earn_state( $order ) || in_array( $status, array( 'cancelled', 'trash' ), true ) ) {
 			return false;
 		}
 
@@ -421,7 +440,7 @@ final class OrderLifecycle {
 
 		$count  = 0;
 		$status = (string) $order->get_status();
-		$paid   = null !== $order->get_date_paid() || in_array( $status, self::paid_statuses(), true );
+		$paid   = ( null !== $order->get_date_paid() || in_array( $status, self::paid_statuses(), true ) ) && ! self::waits_for_completion( $order );
 
 		if ( $paid ) {
 			$count += $this->ensure( $order, EventType::ORDER_PAID, fn (): array => $this->orders->build( $order, EventType::ORDER_PAID ) );
@@ -596,6 +615,33 @@ final class OrderLifecycle {
 		$statuses = function_exists( 'wc_get_is_paid_statuses' ) ? wc_get_is_paid_statuses() : array( 'processing', 'completed' );
 
 		return array_values( array_filter( array_map( 'strval', (array) $statuses ) ) );
+	}
+
+	/**
+	 * Whether the order is paid on delivery and not Completed yet, so it does not count as paid. An order that already
+	 * sent `order.paid` (before this rule, or through the filter) keeps it.
+	 *
+	 * @param \WC_Order $order Order.
+	 * @return bool
+	 */
+	private static function waits_for_completion( \WC_Order $order ): bool {
+		if ( 'completed' === $order->get_status() || OrderMeta::is_paid_event_recorded( $order ) || '' !== OrderMeta::earn_state( $order ) ) {
+			return false;
+		}
+
+		/**
+		 * Filters the payment methods whose orders count as paid only once they are Completed (the money arrives on
+		 * delivery, after WooCommerce has set the order to Processing). Return an empty array to count them as paid at
+		 * Processing, like other methods.
+		 *
+		 * @since 1.0.5
+		 *
+		 * @param string[]  $methods Payment method ids. Default `array( 'cod' )`.
+		 * @param \WC_Order $order   Order.
+		 */
+		$methods = apply_filters( 'pixalink_loyalty_paid_on_completion_methods', array( 'cod' ), $order );
+
+		return is_array( $methods ) && in_array( $order->get_payment_method(), array_map( 'strval', $methods ), true );
 	}
 
 	/**

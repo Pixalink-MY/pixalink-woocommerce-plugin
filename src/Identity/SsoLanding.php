@@ -32,7 +32,12 @@ defined( 'ABSPATH' ) || exit;
  *   to the account, and only that confirmation redeems the ticket and links the account. A ticket is proof of the
  *   member, not of the signed-in shopper's consent, so a link sent by someone else cannot attach their membership;
  * - logged in and linked: the link is refreshed, unless it is to a different member (nothing changes);
- * - logged out: the account linked to the member (or holding the member's verified number) is signed in; with none,
+ * - logged out without the state cookie of the store's sign-in button (a link from the portal's "Order", or one sent
+ *   by someone else): the ticket is redeemed but nothing else happens yet. The member waits in this browser's session
+ *   ({@see SsoLanding::PENDING_TTL}) behind a "Continue as <masked number>?" notice; its link carries a token that
+ *   matches only that session, and only pressing it goes on as below;
+ * - logged out: the account linked to the member is signed in (never one linked to a different member that holds the
+ *   same number; that shopper stays a guest and is asked to log in); with none,
  *   a customer account is created when the store allows registration and the e-mail is free. Accounts that can
  *   do more than shop (editors, shop managers, administrators) are never signed in this way. Otherwise the shopper
  *   stays a guest with a verified link for this session, and a notice says they were recognised for this visit.
@@ -56,7 +61,17 @@ final class SsoLanding {
 	public const CONFIRM_PARAM = 'pixalink_sso_link';
 
 	/**
-	 * Seconds a ticket waits for the signed-in shopper to confirm.
+	 * Query parameter of the "Continue" link a logged-out shopper gets; carries the token of the waiting sign-in.
+	 */
+	public const CONTINUE_PARAM = 'pixalink_sso_continue';
+
+	/**
+	 * WooCommerce session key of a sign-in waiting for a logged-out shopper to continue.
+	 */
+	private const CONTINUE_SESSION_KEY = 'pixalink_loyalty_sso_continue';
+
+	/**
+	 * Seconds a ticket waits for the signed-in shopper to confirm (and a sign-in for a logged-out one to continue).
 	 */
 	public const PENDING_TTL = 600;
 
@@ -128,8 +143,12 @@ final class SsoLanding {
 	public function on_template_redirect(): void {
 		$request_uri = isset( $_SERVER['REQUEST_URI'] ) && is_string( $_SERVER['REQUEST_URI'] ) ? sanitize_url( wp_unslash( $_SERVER['REQUEST_URI'] ) ) : '/';
 
-		// phpcs:ignore WordPress.Security.NonceVerification.Recommended -- confirm() verifies this nonce.
-		if ( isset( $_GET[ self::CONFIRM_PARAM ] ) ) {
+		// phpcs:ignore WordPress.Security.NonceVerification.Recommended -- continue_sign_in() checks the token against the session.
+		if ( isset( $_GET[ self::CONTINUE_PARAM ] ) ) {
+			// phpcs:ignore WordPress.Security.NonceVerification.Recommended -- See above.
+			$token  = is_string( $_GET[ self::CONTINUE_PARAM ] ) ? sanitize_text_field( wp_unslash( $_GET[ self::CONTINUE_PARAM ] ) ) : '';
+			$target = $this->continue_sign_in( $token, $request_uri );
+		} elseif ( isset( $_GET[ self::CONFIRM_PARAM ] ) ) { // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- confirm() verifies this nonce.
 			// phpcs:ignore WordPress.Security.NonceVerification.Recommended -- See above.
 			$nonce  = is_string( $_GET[ self::CONFIRM_PARAM ] ) ? sanitize_text_field( wp_unslash( $_GET[ self::CONFIRM_PARAM ] ) ) : '';
 			$target = $this->confirm( $nonce, $request_uri );
@@ -187,9 +206,59 @@ final class SsoLanding {
 		$link = $this->landing->link_for( $customer, Link::VIA_SSO_TICKET );
 		if ( $user_id > 0 ) {
 			$this->landing->link_account( $user_id, $link );
+		} elseif ( null !== $state ) {
+			$this->landing->sign_in( $customer, $link, true );
 		} else {
-			$this->landing->sign_in( $customer, $link, null !== $state );
+			$this->ask_to_continue( $customer, $link, $target );
+
+			return MemberLanding::where_notices_show( $target );
 		}
+
+		return $target;
+	}
+
+	/**
+	 * The logged-out shopper pressed "Continue": sign in the member whose ticket waits in this browser's session.
+	 *
+	 * @param string $token       Token from the "Continue" link.
+	 * @param string $request_uri Request URI (path and query).
+	 * @return string Absolute URL to redirect to.
+	 */
+	public function continue_sign_in( string $token, string $request_uri ): string {
+		$target  = self::target( $request_uri );
+		$session = function_exists( 'WC' ) ? WC()->session : null;
+		if ( ! $session instanceof \WC_Session ) {
+			return $target;
+		}
+
+		$pending = $session->get( self::CONTINUE_SESSION_KEY );
+		$session->set( self::CONTINUE_SESSION_KEY, null );
+		if ( get_current_user_id() > 0 ) {
+			return $target;
+		}
+
+		$customer = is_array( $pending ) ? ( $pending['customer'] ?? null ) : null;
+		$link     = is_array( $pending ) && is_array( $pending['link'] ?? null ) ? Link::from_array( $pending['link'] ) : null;
+		$valid    = is_array( $pending )
+			&& is_string( $pending['token'] ?? null ) && '' !== $token && hash_equals( $pending['token'], $token )
+			&& is_int( $pending['expires'] ?? null ) && $pending['expires'] >= time()
+			&& is_array( $customer ) && null !== $link;
+		if ( ! $valid ) {
+			MemberLanding::notice( ( new LinkException( LinkException::TICKET_INVALID ) )->user_message() );
+
+			return $target;
+		}
+
+		if ( ! $this->credentials->is_configured() ) {
+			return $target;
+		}
+
+		/**
+		 * The customer {@see SsoLanding::ask_to_continue()} stored.
+		 *
+		 * @var array{id:string,phone:string,verified:bool,phone_country:string|null,email:string|null,first_name:string|null,last_name:string|null} $customer
+		 */
+		$this->landing->sign_in( $customer, $link, false );
 
 		return $target;
 	}
@@ -244,7 +313,7 @@ final class SsoLanding {
 	 * @return string Absolute URL on the home origin.
 	 */
 	public static function target( string $request_uri ): string {
-		$relative = remove_query_arg( array( self::PARAM, self::CONFIRM_PARAM ), '' !== $request_uri ? $request_uri : '/' );
+		$relative = remove_query_arg( array( self::PARAM, self::CONFIRM_PARAM, self::CONTINUE_PARAM ), '' !== $request_uri ? $request_uri : '/' );
 		$relative = '/' === substr( $relative, 0, 1 ) ? $relative : '/' . $relative;
 		$home     = wp_parse_url( home_url() );
 		$origin   = is_array( $home ) && isset( $home['scheme'], $home['host'] )
@@ -302,11 +371,50 @@ final class SsoLanding {
 		set_transient( self::PENDING_TRANSIENT . $user_id, $ticket, self::PENDING_TTL );
 
 		$url = add_query_arg( self::CONFIRM_PARAM, wp_create_nonce( self::nonce_action( $user_id ) ), $target );
+		MemberLanding::notice( MemberLanding::link_question( null, $url ) );
+	}
+
+	/**
+	 * Keep the redeemed member in this browser's session and ask the logged-out shopper to continue as them.
+	 *
+	 * A ticket that did not come with this browser's state cookie may have been opened from a link someone else sent,
+	 * so nobody is signed in (and no membership is attached to the guest) until the shopper presses "Continue". The
+	 * link's token matches only this session, so the link itself is no use in another browser.
+	 *
+	 * @param array{id:string,phone:string,verified:bool,phone_country:string|null,email:string|null,first_name:string|null,last_name:string|null} $customer Customer.
+	 * @param Link                                                                                                                                 $link     Verified link.
+	 * @param string                                                                                                                               $target   Where the shopper lands.
+	 * @return void
+	 */
+	private function ask_to_continue( array $customer, Link $link, string $target ): void {
+		$session = function_exists( 'WC' ) ? WC()->session : null;
+		if ( ! $session instanceof \WC_Session ) {
+			return;
+		}
+
+		// The session cookie carries the waiting sign-in to the next request (headers are still open on template_redirect).
+		if ( $session instanceof \WC_Session_Handler && ! $session->has_session() && ! headers_sent() ) {
+			$session->set_customer_session_cookie( true );
+		}
+
+		$token = SignInState::generate();
+		$session->set(
+			self::CONTINUE_SESSION_KEY,
+			array(
+				'token'    => $token,
+				'customer' => $customer,
+				'link'     => $link->to_array(),
+				'expires'  => time() + self::PENDING_TTL,
+			)
+		);
+
+		$url = add_query_arg( self::CONTINUE_PARAM, $token, $target );
 		MemberLanding::notice(
 			sprintf(
-				/* translators: %s: link that confirms. */
-				__( 'Link this account to your loyalty membership? %s', 'pixalink-loyalty-for-woocommerce' ),
-				'<a class="button" href="' . esc_url( $url ) . '">' . esc_html__( 'Link my account', 'pixalink-loyalty-for-woocommerce' ) . '</a>'
+				/* translators: 1: masked phone number of the member, such as +*******6789; 2: link that continues. */
+				__( 'Continue as %1$s? %2$s', 'pixalink-loyalty-for-woocommerce' ),
+				esc_html( Logger::mask_phone( $link->phone_e164 ) ),
+				'<a class="button" href="' . esc_url( $url ) . '">' . esc_html__( 'Continue', 'pixalink-loyalty-for-woocommerce' ) . '</a>'
 			)
 		);
 	}

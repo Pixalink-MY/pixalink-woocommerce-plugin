@@ -52,6 +52,16 @@ defined( 'ABSPATH' ) || exit;
 final class Module {
 
 	/**
+	 * Query parameter of the link that confirms moving a guest membership to the account; carries the nonce.
+	 */
+	public const CONFIRM_GUEST_LINK_PARAM = 'pixalink_link_membership';
+
+	/**
+	 * Transient prefix of a guest membership waiting for the account holder to confirm (suffix: user id).
+	 */
+	private const GUEST_LINK_TRANSIENT = 'pixalink_loyalty_guest_link_';
+
+	/**
 	 * Outlet credentials.
 	 *
 	 * @var Credentials
@@ -248,6 +258,7 @@ final class Module {
 		add_action( 'pixalink_loyalty_shopper_verified', array( $this, 'on_shopper_verified' ), 10, 3 );
 		add_action( 'pixalink_loyalty_event_delivered', array( $this, 'on_event_delivered' ), 20, 1 );
 		add_action( 'wp_login', array( $this, 'on_login' ), 20, 2 );
+		add_action( 'template_redirect', array( $this, 'on_template_redirect' ), 1 );
 	}
 
 	/**
@@ -362,8 +373,10 @@ final class Module {
 	}
 
 	/**
-	 * `wp_login` callback: a link the shopper verified as a guest in this session moves to their account (never to a
-	 * staff account, which the linker refuses).
+	 * `wp_login` callback: a membership verified as a guest in this browser session waits for the account holder to
+	 * confirm it ({@see Module::on_template_redirect()}); it is never moved silently. The browser may hold a membership
+	 * someone else planted there, and once linked, whoever holds that membership can sign in to the account from the
+	 * member portal. Staff accounts are never offered one.
 	 *
 	 * @param mixed $user_login Login name.
 	 * @param mixed $user       User.
@@ -382,10 +395,125 @@ final class Module {
 		}
 
 		$this->guests->forget( $session_id );
-		try {
-			$this->linker->store( ShopperContext::resolve( (int) $user->ID, $session_id, $this->guests ), $link );
-		} catch ( LinkException $exception ) {
-			unset( $exception ); // A staff account: the linker logged the refusal.
+		if ( CustomerLinker::is_staff( (int) $user->ID ) ) {
+			return;
 		}
+
+		set_transient(
+			self::GUEST_LINK_TRANSIENT . $user->ID,
+			array(
+				'link'  => $link->to_array(),
+				'asked' => false,
+			),
+			SsoLanding::PENDING_TTL
+		);
+	}
+
+	/**
+	 * `template_redirect` callback: ask the signed-in shopper about a waiting guest membership, or handle their answer
+	 * (then redirect to the same URL without the parameter).
+	 *
+	 * @return void
+	 */
+	public function on_template_redirect(): void {
+		// phpcs:ignore WordPress.Security.NonceVerification.Recommended -- confirm_guest_link() verifies this nonce.
+		if ( ! isset( $_GET[ self::CONFIRM_GUEST_LINK_PARAM ] ) ) {
+			$this->ask_about_guest_link();
+
+			return;
+		}
+
+		// phpcs:ignore WordPress.Security.NonceVerification.Recommended -- See above.
+		$nonce       = is_string( $_GET[ self::CONFIRM_GUEST_LINK_PARAM ] ) ? sanitize_text_field( wp_unslash( $_GET[ self::CONFIRM_GUEST_LINK_PARAM ] ) ) : '';
+		$request_uri = isset( $_SERVER['REQUEST_URI'] ) && is_string( $_SERVER['REQUEST_URI'] ) ? sanitize_url( wp_unslash( $_SERVER['REQUEST_URI'] ) ) : '/';
+
+		nocache_headers();
+		wp_safe_redirect( $this->confirm_guest_link( $nonce, $request_uri ), 302, 'Pixalink Loyalty' );
+		exit;
+	}
+
+	/**
+	 * The shopper confirmed: link the guest membership waiting for their account.
+	 *
+	 * @param string $nonce       Nonce from the confirmation link.
+	 * @param string $request_uri Request URI (path and query).
+	 * @return string Absolute URL to redirect to.
+	 */
+	public function confirm_guest_link( string $nonce, string $request_uri ): string {
+		$target  = SsoLanding::target( remove_query_arg( self::CONFIRM_GUEST_LINK_PARAM, '' !== $request_uri ? $request_uri : '/' ) );
+		$user_id = get_current_user_id();
+		if ( $user_id < 1 || false === wp_verify_nonce( $nonce, self::guest_link_nonce_action( $user_id ) ) ) {
+			return $target;
+		}
+
+		$link = self::waiting_guest_link( $user_id );
+		delete_transient( self::GUEST_LINK_TRANSIENT . $user_id );
+		if ( null === $link ) {
+			MemberLanding::notice( ( new LinkException( LinkException::TICKET_INVALID ) )->user_message() );
+
+			return $target;
+		}
+
+		if ( UserMeta::is_verified( $user_id ) ) {
+			return $target;
+		}
+
+		try {
+			$this->linker->store( ShopperContext::resolve( $user_id, '', $this->guests ), $link );
+			MemberLanding::notice( __( 'Your account is now linked to your loyalty membership.', 'pixalink-loyalty-for-woocommerce' ) );
+		} catch ( LinkException $exception ) {
+			MemberLanding::notice( $exception->user_message() );
+		}
+
+		return $target;
+	}
+
+	/**
+	 * Show the question once per waiting membership, naming it by its masked number.
+	 *
+	 * @return void
+	 */
+	private function ask_about_guest_link(): void {
+		$user_id = get_current_user_id();
+		$pending = $user_id > 0 ? get_transient( self::GUEST_LINK_TRANSIENT . $user_id ) : false;
+		if ( ! is_array( $pending ) || ! empty( $pending['asked'] ) || ! function_exists( 'WC' ) || null === WC()->session ) {
+			return;
+		}
+
+		$link = self::waiting_guest_link( $user_id );
+		if ( null === $link || UserMeta::is_verified( $user_id ) ) {
+			delete_transient( self::GUEST_LINK_TRANSIENT . $user_id );
+
+			return;
+		}
+
+		$pending['asked'] = true;
+		set_transient( self::GUEST_LINK_TRANSIENT . $user_id, $pending, SsoLanding::PENDING_TTL );
+
+		$request_uri = isset( $_SERVER['REQUEST_URI'] ) && is_string( $_SERVER['REQUEST_URI'] ) ? sanitize_url( wp_unslash( $_SERVER['REQUEST_URI'] ) ) : '/';
+		$url         = add_query_arg( self::CONFIRM_GUEST_LINK_PARAM, wp_create_nonce( self::guest_link_nonce_action( $user_id ) ), SsoLanding::target( $request_uri ) );
+		MemberLanding::notice( MemberLanding::link_question( Logger::mask_phone( $link->phone_e164 ), $url ) );
+	}
+
+	/**
+	 * The guest membership waiting for this account, if any.
+	 *
+	 * @param int $user_id User id.
+	 * @return Link|null
+	 */
+	private static function waiting_guest_link( int $user_id ): ?Link {
+		$pending = get_transient( self::GUEST_LINK_TRANSIENT . $user_id );
+
+		return is_array( $pending ) && is_array( $pending['link'] ?? null ) ? Link::from_array( $pending['link'] ) : null;
+	}
+
+	/**
+	 * Nonce action of the confirmation link (bound to the account; WordPress also binds it to the session).
+	 *
+	 * @param int $user_id User id.
+	 * @return string
+	 */
+	private static function guest_link_nonce_action( int $user_id ): string {
+		return 'pixalink_guest_link_' . $user_id;
 	}
 }

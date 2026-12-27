@@ -64,3 +64,17 @@ if ( ! class_exists( 'WP_User' ) ) {
 		public $user_email = '';
 	}
 }
+
+if ( ! class_exists( 'WP_Error' ) ) {
+	class WP_Error {
+		/**
+		 * Constructor (the code and message are not read by the tests).
+		 *
+		 * @param string $code    Error code.
+		 * @param string $message Message.
+		 */
+		public function __construct( $code = '', $message = '' ) {
+			unset( $code, $message );
+		}
+	}
+}

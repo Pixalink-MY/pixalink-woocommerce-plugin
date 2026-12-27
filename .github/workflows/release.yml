@@ -4,6 +4,16 @@ name: Release
 # `publish` attaches them to the GitHub Release. Installed self-hosted builds update from that release:
 # src/Updates/UpdateChecker.php reads the latest release and installs its `*-selfhosted.zip` asset, so the
 # repository must stay public and a stable tag must carry that asset.
+#
+# A pushed tag alone does not publish:
+# - `build` refuses a tag whose commit is not on main.
+# - `publish` runs in the `release` environment. Give that environment required reviewers and limit its deployment
+#   tags to `v*` (Settings > Environments), and keep RELEASE_SIGNING_KEY there as an environment secret, so the
+#   signing key is only handed to a run someone approved.
+# - `publish` signs the self-hosted zip (`<zip>.sig`, bin/sign-release.php). Installed sites refuse an update whose
+#   signature does not verify against UpdateChecker::PUBLIC_KEY, and signing fails unless that constant in the zip
+#   is the public half of RELEASE_SIGNING_KEY.
+# Third-party actions are pinned to a commit.
 
 on:
   push:
@@ -14,7 +24,7 @@ concurrency:
   cancel-in-progress: false
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   SLUG: pixalink-loyalty-for-woocommerce
@@ -51,11 +61,13 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+          # Full history, so the tagged commit can be checked against main.
+          fetch-depth: 0
       # The workspace directory belongs to the runner user, not root; without this build-info.php records commit "unknown".
       - run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
       - run: npm ci
 
-      - name: Tag must match the plugin version
+      - name: Tag must match the plugin version and be on main
         id: version
         run: |
           VERSION="$(sed -n 's/^[[:space:]]*\*[[:space:]]*Version:[[:space:]]*//p' "$SLUG.php" | head -n 1 | tr -d '[:space:]')"
@@ -64,6 +76,7 @@ jobs:
             exit 1
           fi
           grep -q "^Stable tag: $VERSION$" readme.txt || { echo "::error::readme.txt Stable tag is not $VERSION."; exit 1; }
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main || { echo "::error::Tag $GITHUB_REF_NAME is not on main."; exit 1; }
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           case "$VERSION" in *-*) echo "prerelease=true" >> "$GITHUB_OUTPUT" ;; *) echo "prerelease=false" >> "$GITHUB_OUTPUT" ;; esac
 
@@ -84,15 +97,33 @@ jobs:
     name: Publish
     needs: build
     runs-on: ubuntu-24.04
+    environment: release
+    permissions:
+      contents: write
     steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@v8
         with:
           name: release-dist
           path: dist
 
+      # PHP comes from the official image (sodium built in), pinned by digest because it is handed the signing key;
+      # nothing is installed on the host.
+      - name: Sign the self-hosted zip
+        env:
+          RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
+        run: |
+          ZIP="$(ls dist/$SLUG-*-selfhosted.zip)"
+          mkdir -p "$RUNNER_TEMP/shipped"
+          unzip -p "$ZIP" "$SLUG/src/Updates/UpdateChecker.php" > "$RUNNER_TEMP/shipped/UpdateChecker.php"
+          docker run --rm -e RELEASE_SIGNING_KEY -v "$PWD:/w" -v "$RUNNER_TEMP/shipped:/shipped:ro" -w /w php:8.4-cli@sha256:d651ca5519da2540f5c7c90488f6e6296a8a768abe6d379a6f53b73d5c413b89 \
+            php bin/sign-release.php "$ZIP" /shipped/UpdateChecker.php
+
       # A pre-release (1.2.3-beta.1) is marked as one, and installed sites skip it.
       - name: GitHub Release
-        uses: softprops/action-gh-release@v3
+        uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3.1.1
         with:
           name: ${{ github.ref_name }}
           prerelease: ${{ needs.build.outputs.prerelease == 'true' }}
@@ -101,5 +132,6 @@ jobs:
           files: |
             dist/pixalink-loyalty-for-woocommerce-*-selfhosted.zip
             dist/pixalink-loyalty-for-woocommerce-*-selfhosted.zip.sha256
+            dist/pixalink-loyalty-for-woocommerce-*-selfhosted.zip.sig
             dist/pixalink-loyalty-for-woocommerce-*-wporg.zip
             dist/pixalink-loyalty-for-woocommerce-*-wporg.zip.sha256
