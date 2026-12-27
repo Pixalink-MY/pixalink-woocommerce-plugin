@@ -32,7 +32,8 @@ defined( 'ABSPATH' ) || exit;
  *   to the account, and only that confirmation redeems the ticket and links the account. A ticket is proof of the
  *   member, not of the signed-in shopper's consent, so a link sent by someone else cannot attach their membership;
  * - logged in and linked: the link is refreshed, unless it is to a different member (nothing changes);
- * - logged out: the account linked to the member (or holding the member's verified number) is signed in; with none,
+ * - logged out: the account linked to the member is signed in (never one linked to a different member that holds the
+ *   same number; that shopper stays a guest and is asked to log in); with none,
  *   a customer account is created when the store allows registration and the e-mail is free. Accounts that can
  *   do more than shop (editors, shop managers, administrators) are never signed in this way. Otherwise the shopper
  *   stays a guest with a verified link for this session, and a notice says they were recognised for this visit.
