@@ -557,6 +557,59 @@ final class SsoLandingTest extends \WP_UnitTestCase {
 		$this->assertStringContainsString( 'already linked to a different loyalty member', implode( ' ', array_column( wc_get_notices( 'notice' ), 'notice' ) ) );
 	}
 
+	public function test_a_ticket_link_without_the_sign_in_button_asks_before_signing_in(): void {
+		$user_id = $this->make_user();
+		$this->link_member( $user_id );
+
+		$target = $this->landing()->handle( Responses::SSO_TICKET_MEMBER . 'abc123', '/cart/?pixalink_sso=x' );
+
+		$this->assertSame( home_url( '/cart/' ), $target );
+		$this->assertSame( 0, get_current_user_id(), 'A link opened in this browser is not proof that its member is the one using it.' );
+		$this->assertNotSame( ShopperContextInterface::STATE_VERIFIED, Plugin::instance()->shopper()->state(), 'Nor is the membership attached to the guest yet.' );
+		$this->assertStringContainsString( 'Continue as +*******6789?', self::notices(), 'The number is masked.' );
+		$continue = $this->confirmation_url();
+		$this->assertStringStartsWith( home_url( '/cart/?' . SsoLanding::CONTINUE_PARAM . '=' ), $continue );
+
+		$target = $this->landing()->continue_sign_in( $this->query_value( $continue, SsoLanding::CONTINUE_PARAM ), '/cart/?' . SsoLanding::CONTINUE_PARAM . '=x' );
+
+		$this->assertSame( home_url( '/cart/' ), $target );
+		$this->assertSame( $user_id, get_current_user_id() );
+	}
+
+	public function test_a_continue_link_works_only_once_and_only_with_its_own_token(): void {
+		$user_id = $this->make_user();
+		$this->link_member( $user_id );
+		$this->landing()->handle( Responses::SSO_TICKET_MEMBER . 'abc123', '/?pixalink_sso=x' );
+		$token = $this->query_value( $this->confirmation_url(), SsoLanding::CONTINUE_PARAM );
+
+		$this->landing()->continue_sign_in( 'forged' . $token, '/' );
+		$this->assertSame( 0, get_current_user_id() );
+
+		$this->landing()->continue_sign_in( $token, '/' );
+		$this->assertSame( 0, get_current_user_id(), 'A wrong token drops the waiting sign-in.' );
+	}
+
+	public function test_a_continue_link_without_a_waiting_sign_in_signs_nobody_in(): void {
+		$this->link_member( $this->make_user() );
+
+		$this->landing()->continue_sign_in( str_repeat( 'a', 43 ), '/?' . SsoLanding::CONTINUE_PARAM . '=x' );
+
+		$this->assertSame( 0, get_current_user_id() );
+	}
+
+	/**
+	 * One query parameter of a URL.
+	 *
+	 * @param string $url  URL.
+	 * @param string $name Parameter.
+	 * @return string
+	 */
+	private function query_value( string $url, string $name ): string {
+		parse_str( (string) wp_parse_url( $url, PHP_URL_QUERY ), $query );
+
+		return (string) ( $query[ $name ] ?? '' );
+	}
+
 	public function test_a_ticket_works_once(): void {
 		$user_id = $this->make_user();
 		$this->link_member( $user_id );
