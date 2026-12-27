@@ -440,7 +440,7 @@ final class Module {
 	 * @return string Absolute URL to redirect to.
 	 */
 	public function confirm_guest_link( string $nonce, string $request_uri ): string {
-		$target  = home_url( remove_query_arg( self::CONFIRM_GUEST_LINK_PARAM, '' !== $request_uri ? $request_uri : '/' ) );
+		$target  = SsoLanding::target( remove_query_arg( self::CONFIRM_GUEST_LINK_PARAM, '' !== $request_uri ? $request_uri : '/' ) );
 		$user_id = get_current_user_id();
 		if ( $user_id < 1 || false === wp_verify_nonce( $nonce, self::guest_link_nonce_action( $user_id ) ) ) {
 			return $target;
@@ -448,7 +448,13 @@ final class Module {
 
 		$link = self::waiting_guest_link( $user_id );
 		delete_transient( self::GUEST_LINK_TRANSIENT . $user_id );
-		if ( null === $link || UserMeta::is_verified( $user_id ) ) {
+		if ( null === $link ) {
+			MemberLanding::notice( ( new LinkException( LinkException::TICKET_INVALID ) )->user_message() );
+
+			return $target;
+		}
+
+		if ( UserMeta::is_verified( $user_id ) ) {
 			return $target;
 		}
 
@@ -470,7 +476,7 @@ final class Module {
 	private function ask_about_guest_link(): void {
 		$user_id = get_current_user_id();
 		$pending = $user_id > 0 ? get_transient( self::GUEST_LINK_TRANSIENT . $user_id ) : false;
-		if ( ! is_array( $pending ) || ! empty( $pending['asked'] ) ) {
+		if ( ! is_array( $pending ) || ! empty( $pending['asked'] ) || ! function_exists( 'WC' ) || null === WC()->session ) {
 			return;
 		}
 

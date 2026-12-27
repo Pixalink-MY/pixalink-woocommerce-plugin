@@ -160,8 +160,13 @@ final class OrderLifecycle {
 		$from = is_string( $from ) ? $from : '';
 		$to   = is_string( $to ) ? $to : '';
 
-		if ( in_array( $to, self::paid_statuses(), true ) ) {
-			$this->record_paid( $order );
+		if ( in_array( $to, self::paid_statuses(), true ) && $this->record_paid( $order ) && 'completed' === $to ) {
+			// Refunds made before a pay-on-completion order was delivered waited for its order.paid.
+			foreach ( $order->get_refunds() as $refund ) {
+				if ( $refund instanceof \WC_Order_Refund ) {
+					$this->record_refund( $order, $refund );
+				}
+			}
 		}
 
 		if ( 'completed' === $to ) {
@@ -336,7 +341,17 @@ final class OrderLifecycle {
 			return false;
 		}
 
-		if ( ( null === $order->get_date_paid() && '' === OrderMeta::earn_state( $order ) ) || self::waits_for_completion( $order ) ) {
+		if ( self::waits_for_completion( $order ) ) {
+			// Not paid yet: the refund goes out after order.paid, at completion. Refunded in full before then, the
+			// order never will be, so its redemption holds are given back.
+			if ( (float) $order->get_remaining_refund_amount() <= 0 ) {
+				$this->release_holds( $order, 'refunded' );
+			}
+
+			return false;
+		}
+
+		if ( null === $order->get_date_paid() && '' === OrderMeta::earn_state( $order ) ) {
 			// Never paid: nothing was earned, so there is nothing to reverse.
 			return false;
 		}
@@ -358,7 +373,7 @@ final class OrderLifecycle {
 	 */
 	public function release_unpaid( \WC_Order $order, string $reason ): bool {
 		$status = (string) $order->get_status();
-		if ( null !== $order->get_date_paid() || '' !== OrderMeta::earn_state( $order ) || in_array( $status, array( 'cancelled', 'trash' ), true ) ) {
+		if ( ( null !== $order->get_date_paid() && ! self::waits_for_completion( $order ) ) || '' !== OrderMeta::earn_state( $order ) || in_array( $status, array( 'cancelled', 'trash' ), true ) ) {
 			return false;
 		}
 
